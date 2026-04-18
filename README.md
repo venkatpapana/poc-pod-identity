@@ -1,37 +1,33 @@
-## Step 1 — Create the EKS cluster:
+
+### Pre-requisites
+- AWS Account(s)
+- aws-cli with keys configured to access your AWS account(s)
+- kubectl (optional)
+- docker desktop / podman desktop (optional)
+
+
+Same AWS account can be used to have EKS cluster as well as the required aws resources or a separate aws account for eks `<eks-aws-account-id>` and application resources `<app-aws-account-id>`
+
+This POC uses https://github.com/venkatpapana/poc-ssm-reader.git as client application. Clone and build it ready.
+
+
+
+# App AWS Account
+
+## Step 0
+###  Create the SSM parameter in your aws account:
 ```
-eksctl create cluster \
-  --name pod-identity-poc \
+aws ssm put-parameter \
+  --name "/poc/team-alpha/db-url" \
+  --value "postgres://poc-db:5432/myapp" \
+  --type SecureString \
   --region us-west-2 \
-  --nodegroup-name poc-nodes \
-  --node-type t3.medium \
-  --nodes 1 \
-  --managed \
-  --profile personal
-  ```
-
-
-Once Cluster is up and node is ready. Let's verify kubectl is talking to it:
-```
-kubectl get nodes
+  --profile app-aws-profile
 ```
 
-## Step 2 — Install the Pod Identity Agent add-on:
+## Step 1 — Create the IAM role with Pod Identity trust policy:
 ```
-eksctl create addon \
-  --name eks-pod-identity-agent \
-  --cluster pod-identity-poc \
-  --region us-west-2 \
-  --profile personal
-```
-
-Verify it's running:
-```
-kubectl get daemonset eks-pod-identity-agent -n kube-system
-```
-
-## Step 3 — Create the IAM role with Pod Identity trust policy:
-```
+# Same or different AWS Account where your resources reside
 aws iam create-role \
   --role-name poc-pod-identity-role \
   --assume-role-policy-document '{
@@ -44,14 +40,23 @@ aws iam create-role \
       "Action": [
         "sts:AssumeRole",
         "sts:TagSession"
-      ]
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:SourceAccount": "<eks-aws-account-id>"
+        },
+        "ArnLike": {
+          "aws:SourceArn": "arn:aws:eks:<region>:<eks-aws-account-id>:cluster/<cluster-name>"
+        }
+      }
     }]
   }' \
-  --profile personal
+  --profile app-aws-profile
 ```
 
-## Step 4 — Attach SSM read policy to the role:
+## Step 2 — Attach policy with required permissions to the role:
 ```
+## using SSM permissions for demo purpose, could by anything
 aws iam put-role-policy \
   --role-name poc-pod-identity-role \
   --policy-name poc-ssm-read \
@@ -63,36 +68,63 @@ aws iam put-role-policy \
         "ssm:GetParameter",
         "ssm:GetParameters"
       ],
-      "Resource": "arn:aws:ssm:us-west-2:274578689245:parameter/poc/team-alpha/*"
+      # optional namespacing \
+      "Resource": "arn:aws:ssm:us-west-2:<app-aws-account-id>:parameter/poc/team-alpha/*" 
     }]
   }' \
-  --profile personal
+  --profile app-aws-profile
 ```
 
-## Step 5 — Create the SSM parameter in your personal account:
+# EKS AWS Account
+
+## Step 0 
+### a. Create the EKS cluster:
 ```
-aws ssm put-parameter \
-  --name "/poc/team-alpha/db-url" \
-  --value "postgres://poc-db:5432/myapp" \
-  --type SecureString \
+eksctl create cluster \
+  --name pod-identity-poc \
   --region us-west-2 \
-  --profile personal
+  --nodegroup-name poc-nodes \
+  --node-type t3.medium \
+  --nodes 1 \
+  --managed \
+  --profile eks-aws-profile
+  ```
+
+
+Once Cluster is up and node is ready. Let's verify kubectl is talking to it:
 ```
-## Step 6 — Create the ServiceAccount in the cluster:
+kubectl get nodes
+```
+
+### b. Install the Pod Identity Agent add-on:
+```
+eksctl create addon \
+  --name eks-pod-identity-agent \
+  --cluster pod-identity-poc \
+  --region us-west-2 \
+  --profile eks-aws-profile
+```
+
+Verify it's running:
+```
+kubectl get daemonset eks-pod-identity-agent -n kube-system
+```
+
+## Step 1 — Create the ServiceAccount in the cluster:
 ```
 kubectl create namespace poc
 kubectl create serviceaccount ssm-reader-sa -n poc
 ```
 
-## Step 7 — Create the Pod Identity Association:
+## Step 2 — Create the Pod Identity Association:
 ```
 aws eks create-pod-identity-association \
   --cluster-name pod-identity-poc \
   --namespace poc \
   --service-account ssm-reader-sa \
-  --role-arn arn:aws:iam::274578689245:role/poc-pod-identity-role \
+  --role-arn arn:aws:iam::<app-aws-account-id>:role/poc-pod-identity-role \
   --region us-west-2 \
-  --profile personal
+  --profile eks-aws-profile
 ```
 
 Verify it:
@@ -100,7 +132,7 @@ Verify it:
 aws eks list-pod-identity-associations \
   --cluster-name pod-identity-poc \
   --region us-west-2 \
-  --profile personal
+  --profile eks-aws-profile
 ```
 
 # Make sure kubectl is pointing at your EKS cluster not minikube
@@ -117,28 +149,29 @@ If it's still pointing at minikube, switch it:
 kubectl config use-context venkatp@pod-identity-poc.us-west-2.eksctl.io
 ```
 
+
 # Now push the image to ECR — EKS can't pull from your local podman like minikube could, so we need a registry:
 
 ```
-# Create an ECR repository in your personal account
+# Create an ECR repository in your app-aws-profile account
 aws ecr create-repository \
   --repository-name poc-ssm-reader \
   --region us-west-2 \
-  --profile personal
+  --profile eks-aws-profile
 
 # Authenticate docker to ECR
 aws ecr get-login-password \
   --region us-west-2 \
-  --profile personal | docker login \
+  --profile eks-aws-profile | docker login \
   --username AWS \
-  --password-stdin 274578689245.dkr.ecr.us-west-2.amazonaws.com
+  --password-stdin <eks-aws-account-id>.dkr.ecr.us-west-2.amazonaws.com
 
 # Tag and push
 podman tag poc-ssm-reader:local \
-  274578689245.dkr.ecr.us-west-2.amazonaws.com/poc-ssm-reader:latest
+  <eks-aws-account-id>.dkr.ecr.us-west-2.amazonaws.com/poc-ssm-reader:latest
 
 podman push \
-  274578689245.dkr.ecr.us-west-2.amazonaws.com/poc-ssm-reader:latest
+  <eks-aws-account-id>.dkr.ecr.us-west-2.amazonaws.com/poc-ssm-reader:latest
 ```
 
 # Deploy it:
@@ -152,4 +185,12 @@ kubectl get pods -n poc -w
 # Pod is running with no k8s secret, no keys anywhere. Check the logs:
 ```
 kubectl logs -n poc -l app=poc-ssm-reader
+```
+
+# Cleanup
+```
+eksctl delete cluster \
+  --name pod-identity-poc \
+  --region us-west-2 \
+  --profile eks-aws-profile
 ```
